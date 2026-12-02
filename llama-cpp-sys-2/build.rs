@@ -88,14 +88,45 @@ fn parse_target_os() -> Result<(TargetOs, String), String> {
     }
 }
 
+// Mneme patch (issues/038-bundled-notes-engine.md): the profile folder is the
+// parent of the `build` folder that holds OUT_DIR. Cargo's old layout puts
+// OUT_DIR at `<profile>/build/<pkg>-<hash>/out`, and the layout Cargo 1.100
+// always uses at `<profile>/build/<pkg>/<hash>/out`, so a fixed third
+// ancestor is right for the first and one level short for the second.
 fn get_cargo_target_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let out_dir = env::var("OUT_DIR")?;
     let path = PathBuf::from(out_dir);
     let target_dir = path
         .ancestors()
-        .nth(3)
-        .ok_or("OUT_DIR is not deep enough")?;
+        .skip(1)
+        .find(|dir| dir.file_name().is_some_and(|name| name == "build"))
+        .and_then(Path::parent)
+        .ok_or("OUT_DIR is not inside a Cargo `build` folder")?;
     Ok(target_dir.to_path_buf())
+}
+
+// Mneme patch: the copies next to the binaries are a convenience for running
+// them from the target folder, so a folder that does not exist is skipped and
+// a link that fails is a warning, not a panic. The old layout's shared `deps`
+// folder is gone in Cargo 1.100's; test binaries there find the libraries
+// through the link search paths Cargo adds when it runs them.
+fn link_asset_into(asset: &Path, dir: &Path, filename: &str) {
+    if !dir.is_dir() {
+        debug_log!("SKIP HARD LINK into missing {}", dir.display());
+        return;
+    }
+    let dst = dir.join(filename);
+    debug_log!("HARD LINK {} TO {}", asset.display(), dst.display());
+    if dst.exists() {
+        return;
+    }
+    if let Err(error) = std::fs::hard_link(asset, &dst) {
+        println!(
+            "cargo:warning=could not link {} to {}: {error}",
+            asset.display(),
+            dst.display()
+        );
+    }
 }
 
 /// Filename prefix used for libraries on this platform.
@@ -1546,27 +1577,14 @@ fn main() {
             let asset_clone = asset.clone();
             let filename = asset_clone.file_name().unwrap();
             let filename = filename.to_str().unwrap();
-            let dst = target_dir.join(filename);
-            debug_log!("HARD LINK {} TO {}", asset.display(), dst.display());
-            if !dst.exists() {
-                std::fs::hard_link(asset.clone(), dst).unwrap();
-            }
+            link_asset_into(&asset, &target_dir, filename);
 
             // Copy DLLs to examples as well
-            if target_dir.join("examples").exists() {
-                let dst = target_dir.join("examples").join(filename);
-                debug_log!("HARD LINK {} TO {}", asset.display(), dst.display());
-                if !dst.exists() {
-                    std::fs::hard_link(asset.clone(), dst).unwrap();
-                }
-            }
+            link_asset_into(&asset, &target_dir.join("examples"), filename);
 
-            // Copy DLLs to target/profile/deps as well for tests
-            let dst = target_dir.join("deps").join(filename);
-            debug_log!("HARD LINK {} TO {}", asset.display(), dst.display());
-            if !dst.exists() {
-                std::fs::hard_link(asset.clone(), dst).unwrap();
-            }
+            // Copy DLLs to target/profile/deps as well for tests (Mneme
+            // patch: only where that folder exists, in Cargo's old layout)
+            link_asset_into(&asset, &target_dir.join("deps"), filename);
         }
     }
 }
